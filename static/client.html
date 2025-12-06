@@ -1,0 +1,162 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>WebRTC Audio -- Client</title>
+</head>
+<body>
+  <h2>Mini WebRTC audio (sans téléphone)</h2>
+
+  <label>Room ID: <input id="room" value="testroom"></label>
+  <label>Your ID: <input id="peer" value="peerA"></label>
+  <button id="connectBtn">Connect (WebSocket)</button>
+  <button id="callBtn" disabled>Call / Start</button>
+  <button id="hangBtn" disabled>Hangup</button>
+  <p id="status">status: idle</p>
+
+  <h3>Local audio</h3>
+  <audio id="localAudio" autoplay muted></audio>
+  <h3>Remote audio</h3>
+  <audio id="remoteAudio" autoplay></audio>
+
+<script>
+const connectBtn = document.getElementById("connectBtn");
+const callBtn = document.getElementById("callBtn");
+const hangBtn = document.getElementById("hangBtn");
+const statusEl = document.getElementById("status");
+const localAudio = document.getElementById("localAudio");
+const remoteAudio = document.getElementById("remoteAudio");
+
+let ws = null;
+let pc = null;
+let localStream = null;
+let roomId = null;
+let peerId = null;
+
+// ICE servers (STUN only here). Add TURN if needed.
+const iceConfig = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" }
+    // If you have a TURN server, add here:
+    // { urls: "turn:turn.example.com:3478", username: "user", credential: "pass" }
+  ]
+};
+
+connectBtn.onclick = async () => {
+  roomId = document.getElementById("room").value.trim();
+  peerId = document.getElementById("peer").value.trim();
+  if (!roomId || !peerId) {
+    alert("Indique room et peer id");
+    return;
+  }
+  const wsUrl = `${location.origin.replace(/^http/, 'ws')}/ws/${encodeURIComponent(roomId)}/${encodeURIComponent(peerId)}`;
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    status("WebSocket connected");
+    callBtn.disabled = false;
+  };
+  ws.onmessage = async (ev) => {
+    const data = JSON.parse(ev.data);
+    console.log("signal received:", data);
+    if (data.type === "offer") {
+      await ensurePeer();
+      await pc.setRemoteDescription(new RTCSessionDescription(data));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal({ type: "answer", sdp: pc.localDescription.sdp });
+    } else if (data.type === "answer") {
+      await pc.setRemoteDescription(new RTCSessionDescription(data));
+    } else if (data.type === "ice") {
+      try {
+        await pc.addIceCandidate(data.candidate);
+      } catch (e) {
+        console.warn("Error adding ICE candidate", e);
+      }
+    }
+  };
+  ws.onclose = () => {
+    status("WebSocket closed");
+    callBtn.disabled = true;
+  };
+  ws.onerror = (e) => {
+    console.error("ws error", e);
+    status("WebSocket error");
+  };
+};
+
+callBtn.onclick = async () => {
+  await ensurePeer();
+  // Create offer only if you're initiating
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  sendSignal({ type: "offer", sdp: pc.localDescription.sdp });
+  status("Offer sent");
+  callBtn.disabled = true;
+  hangBtn.disabled = false;
+};
+
+hangBtn.onclick = () => {
+  if (pc) {
+    pc.close();
+    pc = null;
+  }
+  if (localStream) {
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+  }
+  hangBtn.disabled = true;
+  callBtn.disabled = false;
+  status("Hung up");
+};
+
+function sendSignal(obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    console.warn("WS not open");
+    return;
+  }
+  ws.send(JSON.stringify(obj));
+}
+
+async function ensurePeer() {
+  if (pc) return;
+  // get microphone
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    localAudio.srcObject = localStream;
+  } catch (e) {
+    alert("Impossible d'accéder au micro: " + e);
+    throw e;
+  }
+
+  pc = new RTCPeerConnection(iceConfig);
+  // add local tracks
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+  pc.ontrack = (ev) => {
+    console.log("remote track", ev);
+    // attach first stream
+    remoteAudio.srcObject = ev.streams[0];
+  };
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      sendSignal({ type: "ice", candidate: ev.candidate });
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    console.log("pc state:", pc.connectionState);
+    status("PC: " + pc.connectionState);
+    if (pc.connectionState === "connected") {
+      hangBtn.disabled = false;
+    }
+    if (pc.connectionState === "disconnected" || pc.connectionState === "failed" || pc.connectionState === "closed") {
+      hangBtn.disabled = true;
+      callBtn.disabled = false;
+    }
+  };
+}
+function status(txt){ statusEl.textContent = "status: " + txt; }
+</script>
+</body>
+</html>
